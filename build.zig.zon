@@ -1,0 +1,13 @@
+.{
+    .name = .lilfa,
+    .version = "0.1.0",
+    .fingerprint = 0x94117a7368530ace,
+    .minimum_zig_version = "0.15.2",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}
