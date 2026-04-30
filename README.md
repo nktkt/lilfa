@@ -80,11 +80,22 @@ approximate Riemann solver at interfaces; time integration is forward Euler
 with a CFL-limited step. The body force `f_em(z)` is a Gaussian whose
 integral reproduces the 0-D total thrust.
 
-The default demo wraps a Laval nozzle around the 2 kA self-field operating
-point: convergent inlet (78.5 cm^2), throat at z = 80 mm (31 cm^2),
-divergent expansion back out to 78.5 cm^2 over 300 mm. Subsonic inlet
-(M = 0.3) accelerates through the throat to M = 1; the body force
-centered at z = 160 mm pushes the supersonic stream to M ≈ 7.8 at exit.
+In addition to the body-force term, the energy equation accepts an
+**ohmic Joule-heating** source `P_joule = J * V_floor` distributed along
+the same Gaussian as `f_em`. At each cell the **Saha ionization fraction**
+`alpha(T_local, n_h_local)` is computed as a diagnostic.
+
+The default demo runs the Laval nozzle around the 2 kA self-field operating
+point twice:
+
+- **Cold (P_joule = 0):** the supersonic expansion cools the plasma from
+  ~25,000 K to ~4,600 K; alpha drops from 1.000 to ~0.96 near the exit,
+  showing recombination ("frozen flow").
+- **Hot (P_joule = 50 kW):** ohmic dissipation dumps 50 kW into the same
+  region; T spikes to ~240,000 K and Mach number is held near unity by
+  Rayleigh-style thermal choking — illustrating why disposing of
+  resistive losses (radiation, wall conduction) is the central design
+  problem in real MPD thrusters.
 
 Conservation checks reported every run:
 - Mass flux `rho * u * A` is constant along z within HLL numerical

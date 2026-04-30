@@ -226,7 +226,7 @@ pub fn main() !void {
     // centered at 160 mm — well inside the divergent supersonic region.
     const a_max = math.pi * geom.r_anode * geom.r_anode;
     const a_throat = 0.4 * a_max;
-    _ = try sim1d.run(allocator, .{
+    const sim_template = sim1d.SimParams{
         .n_cells = 240,
         .length = 0.30,
         .nozzle = .{
@@ -237,12 +237,24 @@ pub fn main() !void {
         },
         .mdot = mdot,
         .t_inlet = 23000.0,
-        .f_em_total = perf_demo.thrust,                  // ~1.15 N at 2 kA
+        .f_em_total = perf_demo.thrust,
+        .joule_power_total = 0.0,
         .z_force = 0.16,
         .sigma_force = 0.03,
-        .inlet_mach = 0.3,                               // subsonic — Laval handles transit
+        .inlet_mach = 0.3,
         .max_steps = 120_000,
-    });
+    };
+
+    // Run twice: cold (no Joule heating, adiabatic Laval expansion cools the
+    // plasma until Saha alpha starts to drop) and hot (full ohmic dissipation
+    // J * V_floor ~ 50 kW dumped into the body-force region).
+    var sim_cold = sim_template;
+    sim_cold.joule_power_total = 0.0;
+    _ = try sim1d.run(allocator, sim_cold);
+
+    var sim_hot = sim_template;
+    sim_hot.joule_power_total = op_demo.current * op_demo.v_floor;
+    _ = try sim1d.run(allocator, sim_hot);
 }
 
 // Tests --------------------------------------------------------------------

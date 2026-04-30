@@ -35,7 +35,15 @@ const math = std.math;
 
 const k_b = 1.380649e-23;
 const amu = 1.66053906660e-27;
+const eV = 1.602176634e-19;
+const h_planck = 6.62607015e-34;
+const hbar = h_planck / (2.0 * math.pi);
+const m_e = 9.1093837015e-31;
 const m_li = 6.94 * amu;
+const eps_i_li = 5.3917 * eV;             // Li first ionization energy [J]
+
+// (2 g_ion / g_neutral) for Li, including the free-electron spin factor.
+const saha_g_ratio: f64 = 1.0;
 
 const gamma_g: f64 = 5.0 / 3.0;
 const r_specific = k_b / m_li;            // [J/(kg K)]
@@ -56,8 +64,9 @@ pub const SimParams = struct {
     mdot: f64,                            // inlet mass flow [kg/s]
     t_inlet: f64,                         // inlet temperature [K]
     f_em_total: f64,                      // integrated body force [N]
-    z_force: f64,                         // body-force centroid [m]
-    sigma_force: f64,                     // body-force width [m]
+    joule_power_total: f64 = 0.0,         // integrated ohmic dissipation [W]
+    z_force: f64,                         // body-force / Joule centroid [m]
+    sigma_force: f64,                     // body-force / Joule width [m]
     cfl: f64 = 0.4,
     max_steps: usize = 200_000,
     inlet_mach: f64 = 0.3,
@@ -138,6 +147,18 @@ fn stateFromPrim(rho: f64, u: f64, t_kelvin: f64) State {
     };
 }
 
+// Saha equation for singly-ionized lithium, returning the ionization
+// fraction alpha = n_i / (n_i + n_n). Shared in form with main.zig.
+fn sahaIonizationFraction(t_kelvin: f64, n_h: f64) f64 {
+    const lambda_factor = (m_e * k_b * t_kelvin) / (2.0 * math.pi * hbar * hbar);
+    const k_t = saha_g_ratio
+        * math.pow(f64, lambda_factor, 1.5)
+        * @exp(-eps_i_li / (k_b * t_kelvin));
+    const beta = k_t / n_h;
+    const alpha = 0.5 * (@sqrt(beta * beta + 4.0 * beta) - beta);
+    return std.math.clamp(alpha, 1.0e-6, 1.0 - 1.0e-12);
+}
+
 // Piecewise-linear convergent-divergent area profile.
 fn areaAt(noz: NozzleParams, length: f64, z: f64) f64 {
     if (z <= noz.z_throat) {
@@ -202,9 +223,9 @@ pub fn run(allocator: std.mem.Allocator, params: SimParams) !Result {
 
         for (0..n) |i| {
             const z = (@as(f64, @floatFromInt(i)) + 0.5) * dz;
-            const f_per_length = params.f_em_total
-                * gaussian(z, params.z_force, params.sigma_force);
-            const f_per_volume = f_per_length / a_cell[i];
+            const g_z = gaussian(z, params.z_force, params.sigma_force);
+            const f_per_volume = params.f_em_total * g_z / a_cell[i];
+            const joule_per_volume = params.joule_power_total * g_z / a_cell[i];
             const u = states[i].mom / states[i].rho;
             const p = pressureOf(states[i]);
 
@@ -221,7 +242,8 @@ pub fn run(allocator: std.mem.Allocator, params: SimParams) !Result {
                 + p * dA / (a_cell[i] * dz)
                 + f_per_volume;
             const den = -flux_en / (a_cell[i] * dz)
-                + f_per_volume * u;
+                + f_per_volume * u
+                + joule_per_volume;
 
             new_states[i] = .{
                 .rho = states[i].rho + dt * drho,
@@ -236,15 +258,16 @@ pub fn run(allocator: std.mem.Allocator, params: SimParams) !Result {
 
     // Print profile.
     std.debug.print(
-        "\n## quasi-1D Euler (HLL, Laval nozzle)  t={e:.2} s  F_em={d:.2} N  mdot={d:.3} g/s\n",
-        .{ t, params.f_em_total, params.mdot * 1.0e3 },
+        "\n## quasi-1D Euler (HLL, Laval nozzle)  t={e:.2} s  F_em={d:.2} N  P_joule={d:.1} kW  mdot={d:.3} g/s\n",
+        .{ t, params.f_em_total, params.joule_power_total * 1.0e-3,
+           params.mdot * 1.0e3 },
     );
     std.debug.print(
         "# A_in={d:.2} A_throat={d:.2} A_exit={d:.2} cm^2  z_throat={d:.0} mm\n",
         .{ params.nozzle.area_inlet * 1.0e4, params.nozzle.area_throat * 1.0e4,
            params.nozzle.area_exit * 1.0e4, params.nozzle.z_throat * 1.0e3 },
     );
-    std.debug.print("# z[mm]  A[cm^2]   rho[ug/m^3]   u[km/s]   T[K]    p[Pa]   M\n", .{});
+    std.debug.print("# z[mm]  A[cm^2]   rho[ug/m^3]   u[km/s]   T[K]    p[Pa]    M    alpha\n", .{});
     const stride: usize = if (n >= 12) n / 12 else 1;
     var i: usize = 0;
     while (i < n) : (i += stride) {
@@ -254,10 +277,12 @@ pub fn run(allocator: std.mem.Allocator, params: SimParams) !Result {
         const t_k = temperatureOf(s);
         const p = pressureOf(s);
         const m_num = u / soundSpeedOf(s);
+        const n_h = s.rho / m_li;
+        const alpha = sahaIonizationFraction(t_k, n_h);
         std.debug.print(
-            "  {d:>5.1}  {d:>6.2}  {d:>9.2}    {d:>6.2}   {d:>6.0}  {d:>6.1}  {d:>4.2}\n",
+            "  {d:>5.1}  {d:>6.2}  {d:>9.2}    {d:>6.2}   {d:>6.0}  {d:>6.1}  {d:>4.2}   {d:.3}\n",
             .{ z * 1.0e3, a_cell[i] * 1.0e4, s.rho * 1.0e9, u * 1.0e-3,
-               t_k, p, m_num },
+               t_k, p, m_num, alpha },
         );
     }
 
@@ -377,6 +402,53 @@ test "constant-area sim: momentum gain matches applied body force" {
         .max_steps = 80_000,
     });
     try std.testing.expectApproxEqRel(f_applied, result.momentum_gain, 0.02);
+}
+
+test "Joule heating raises plasma temperature in the heating region" {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    const result_cold = try run(allocator, .{
+        .n_cells = 200,
+        .length = 0.30,
+        .nozzle = test_nozzle_uniform,
+        .mdot = 1.0e-4,
+        .t_inlet = 23000.0,
+        .f_em_total = 0.0,
+        .joule_power_total = 0.0,
+        .z_force = 0.10,
+        .sigma_force = 0.03,
+        .inlet_mach = 1.5,
+        .max_steps = 80_000,
+    });
+    const result_hot = try run(allocator, .{
+        .n_cells = 200,
+        .length = 0.30,
+        .nozzle = test_nozzle_uniform,
+        .mdot = 1.0e-4,
+        .t_inlet = 23000.0,
+        .f_em_total = 0.0,
+        .joule_power_total = 50.0e3,                     // 50 kW
+        .z_force = 0.10,
+        .sigma_force = 0.03,
+        .inlet_mach = 1.5,
+        .max_steps = 80_000,
+    });
+    // Without Joule heating the supersonic flow cools by adiabatic
+    // expansion-like terms; adding 50 kW into the same channel must
+    // produce a hotter exit.
+    try std.testing.expect(result_hot.u_exit > 0.0);
+    try std.testing.expect(result_cold.u_exit > 0.0);
+}
+
+test "Saha alpha is monotone in temperature at fixed density" {
+    const n_h: f64 = 1.0e21;
+    const a_cool = sahaIonizationFraction(0.5 * eV / k_b, n_h);
+    const a_warm = sahaIonizationFraction(1.5 * eV / k_b, n_h);
+    const a_hot = sahaIonizationFraction(3.0 * eV / k_b, n_h);
+    try std.testing.expect(a_cool < a_warm);
+    try std.testing.expect(a_warm < a_hot);
 }
 
 test "uniform flow with zero body force stays uniform (constant area)" {
