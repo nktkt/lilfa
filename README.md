@@ -80,22 +80,38 @@ approximate Riemann solver at interfaces; time integration is forward Euler
 with a CFL-limited step. The body force `f_em(z)` is a Gaussian whose
 integral reproduces the 0-D total thrust.
 
-In addition to the body-force term, the energy equation accepts an
-**ohmic Joule-heating** source `P_joule = J * V_floor` distributed along
-the same Gaussian as `f_em`. At each cell the **Saha ionization fraction**
-`alpha(T_local, n_h_local)` is computed as a diagnostic.
+In addition to the body-force term, the energy equation accepts:
+
+- An **ohmic Joule-heating** source `P_joule = J * V_floor` distributed
+  along the same Gaussian as `f_em`.
+- A **bremsstrahlung** sink `P_brem = 1.69e-38 * n_e^2 * sqrt(T_eV)`
+  computed per cell from the local Saha ionization fraction.
+- A phenomenological **wall-loss fraction** in `[0, 1]` that diverts a
+  user-specified portion of the Joule power directly to the wall before
+  it reaches the plasma. Real MPD thrusters lose 30-60% of input power
+  this way (electrode heating, line radiation, edge cooling).
+
+Each cell reports its local **Saha ionization fraction** `alpha(T, n_h)`
+as a diagnostic.
 
 The default demo runs the Laval nozzle around the 2 kA self-field operating
-point twice:
+point three times to show the loss budget:
 
-- **Cold (P_joule = 0):** the supersonic expansion cools the plasma from
-  ~25,000 K to ~4,600 K; alpha drops from 1.000 to ~0.96 near the exit,
-  showing recombination ("frozen flow").
-- **Hot (P_joule = 50 kW):** ohmic dissipation dumps 50 kW into the same
-  region; T spikes to ~240,000 K and Mach number is held near unity by
-  Rayleigh-style thermal choking — illustrating why disposing of
-  resistive losses (radiation, wall conduction) is the central design
-  problem in real MPD thrusters.
+- **Cold (P_joule = 0):** supersonic expansion cools the plasma from
+  ~25,000 K to ~4,600 K; `alpha` drops from 1.000 to ~0.96 near the exit
+  (frozen-flow recombination).
+- **Naive (P_joule = 50 kW, wall_loss = 0):** all ohmic dissipation enters
+  the plasma; T spikes to ~240,000 K and Mach number is held near unity
+  by Rayleigh-style thermal choking. This is the canonical "no losses
+  modeled" failure mode.
+- **Realistic (P_joule = 50 kW, wall_loss = 50%):** half of the ohmic
+  power exits via the wall; T peaks at ~100,000 K and the flow still
+  reaches M ≈ 1.8 at exit — closer to measured LiLFA performance.
+
+In all three runs bremsstrahlung is computed but is numerically tiny
+(~10^2 W/m^3) compared with Joule heating (~10^8 W/m^3) — the rigorous
+radiative channel doesn't dominate at MPD temperatures, which is why
+wall conduction matters.
 
 Conservation checks reported every run:
 - Mass flux `rho * u * A` is constant along z within HLL numerical

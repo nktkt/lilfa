@@ -245,16 +245,26 @@ pub fn main() !void {
         .max_steps = 120_000,
     };
 
-    // Run twice: cold (no Joule heating, adiabatic Laval expansion cools the
-    // plasma until Saha alpha starts to drop) and hot (full ohmic dissipation
-    // J * V_floor ~ 50 kW dumped into the body-force region).
+    // Three side-by-side runs to compare loss-channel models:
+    //   1. cold:     no Joule heating (adiabatic Laval expansion).
+    //   2. naive:    full Joule heating dumped into the plasma; T spikes
+    //                because the model has no way to dissipate the heat.
+    //   3. realistic: same Joule heating, but wall_loss_fraction = 0.5
+    //                takes half the ohmic power out of the plasma directly,
+    //                approximating wall conduction + line radiation losses
+    //                that real MPD thrusters bleed off.
     var sim_cold = sim_template;
     sim_cold.joule_power_total = 0.0;
     _ = try sim1d.run(allocator, sim_cold);
 
-    var sim_hot = sim_template;
-    sim_hot.joule_power_total = op_demo.current * op_demo.v_floor;
-    _ = try sim1d.run(allocator, sim_hot);
+    var sim_naive = sim_template;
+    sim_naive.joule_power_total = op_demo.current * op_demo.v_floor;
+    _ = try sim1d.run(allocator, sim_naive);
+
+    var sim_realistic = sim_template;
+    sim_realistic.joule_power_total = op_demo.current * op_demo.v_floor;
+    sim_realistic.wall_loss_fraction = 0.5;
+    _ = try sim1d.run(allocator, sim_realistic);
 }
 
 // Tests --------------------------------------------------------------------

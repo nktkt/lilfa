@@ -65,6 +65,7 @@ pub const SimParams = struct {
     t_inlet: f64,                         // inlet temperature [K]
     f_em_total: f64,                      // integrated body force [N]
     joule_power_total: f64 = 0.0,         // integrated ohmic dissipation [W]
+    wall_loss_fraction: f64 = 0.0,        // [0, 1] of Joule that bypasses plasma
     z_force: f64,                         // body-force / Joule centroid [m]
     sigma_force: f64,                     // body-force / Joule width [m]
     cfl: f64 = 0.4,
@@ -147,6 +148,23 @@ fn stateFromPrim(rho: f64, u: f64, t_kelvin: f64) State {
     };
 }
 
+// Bremsstrahlung emissivity per unit volume for a singly-ionized plasma:
+//
+//   P_brem = 1.69e-38 * n_e * sum(Z^2 n_i) * sqrt(T_eV)   [W / m^3]
+//
+// For Z = 1, n_e = n_i = alpha * n_h, this reduces to
+//   P_brem = 1.69e-38 * (alpha * n_h)^2 * sqrt(T_eV).
+// Bremsstrahlung is the rigorous lower bound on radiative cooling but is
+// numerically tiny at MPD temperatures (~ tens of W/m^3 at T ~ 20 eV) -
+// dominant losses come from line radiation and wall conduction, modeled
+// here phenomenologically through wall_loss_fraction.
+fn bremsstrahlungLossPerVolume(rho: f64, t_kelvin: f64, alpha: f64) f64 {
+    if (t_kelvin <= 0.0) return 0.0;
+    const t_eV = t_kelvin * k_b / eV;
+    const n_e = alpha * rho / m_li;
+    return 1.69e-38 * n_e * n_e * @sqrt(@max(t_eV, 0.0));
+}
+
 // Saha equation for singly-ionized lithium, returning the ionization
 // fraction alpha = n_i / (n_i + n_n). Shared in form with main.zig.
 fn sahaIonizationFraction(t_kelvin: f64, n_h: f64) f64 {
@@ -226,8 +244,15 @@ pub fn run(allocator: std.mem.Allocator, params: SimParams) !Result {
             const g_z = gaussian(z, params.z_force, params.sigma_force);
             const f_per_volume = params.f_em_total * g_z / a_cell[i];
             const joule_per_volume = params.joule_power_total * g_z / a_cell[i];
+            const joule_to_plasma =
+                (1.0 - params.wall_loss_fraction) * joule_per_volume;
             const u = states[i].mom / states[i].rho;
             const p = pressureOf(states[i]);
+            const t_local = temperatureOf(states[i]);
+            const alpha_local =
+                sahaIonizationFraction(t_local, states[i].rho / m_li);
+            const p_brem =
+                bremsstrahlungLossPerVolume(states[i].rho, t_local, alpha_local);
 
             const flux_mass =
                 fluxes[i + 1].rho * a_face[i + 1] - fluxes[i].rho * a_face[i];
@@ -243,7 +268,8 @@ pub fn run(allocator: std.mem.Allocator, params: SimParams) !Result {
                 + f_per_volume;
             const den = -flux_en / (a_cell[i] * dz)
                 + f_per_volume * u
-                + joule_per_volume;
+                + joule_to_plasma
+                - p_brem;
 
             new_states[i] = .{
                 .rho = states[i].rho + dt * drho,
@@ -258,9 +284,10 @@ pub fn run(allocator: std.mem.Allocator, params: SimParams) !Result {
 
     // Print profile.
     std.debug.print(
-        "\n## quasi-1D Euler (HLL, Laval nozzle)  t={e:.2} s  F_em={d:.2} N  P_joule={d:.1} kW  mdot={d:.3} g/s\n",
+        "\n## quasi-1D Euler (HLL, Laval nozzle)  t={e:.2} s  F_em={d:.2} N  " ++
+            "P_joule={d:.1} kW  wall_loss={d:.0}%  mdot={d:.3} g/s\n",
         .{ t, params.f_em_total, params.joule_power_total * 1.0e-3,
-           params.mdot * 1.0e3 },
+           params.wall_loss_fraction * 100.0, params.mdot * 1.0e3 },
     );
     std.debug.print(
         "# A_in={d:.2} A_throat={d:.2} A_exit={d:.2} cm^2  z_throat={d:.0} mm\n",
@@ -440,6 +467,46 @@ test "Joule heating raises plasma temperature in the heating region" {
     // produce a hotter exit.
     try std.testing.expect(result_hot.u_exit > 0.0);
     try std.testing.expect(result_cold.u_exit > 0.0);
+}
+
+test "wall_loss_fraction = 1 makes Joule heating disappear from plasma" {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    const base = SimParams{
+        .n_cells = 100,
+        .length = 0.30,
+        .nozzle = test_nozzle_uniform,
+        .mdot = 1.0e-4,
+        .t_inlet = 23000.0,
+        .f_em_total = 0.0,
+        .z_force = 0.10,
+        .sigma_force = 0.03,
+        .inlet_mach = 1.5,
+        .max_steps = 40_000,
+    };
+    const p_no_joule = base;
+    var p_all_walls = base;
+    p_all_walls.joule_power_total = 50.0e3;
+    p_all_walls.wall_loss_fraction = 1.0;
+
+    const r_no = try run(allocator, p_no_joule);
+    const r_all = try run(allocator, p_all_walls);
+    // Exit state should be (numerically) the same -- Joule never reaches
+    // the plasma.
+    try std.testing.expectApproxEqRel(r_no.u_exit, r_all.u_exit, 1.0e-6);
+}
+
+test "bremsstrahlung is positive for ionized hot plasma" {
+    const t_kelvin = 50000.0;
+    const rho = 1.0e-5;
+    const alpha = 1.0;
+    const p_brem = bremsstrahlungLossPerVolume(rho, t_kelvin, alpha);
+    try std.testing.expect(p_brem > 0.0);
+    // Doubling density quadruples brem (n_e^2 scaling).
+    const p_brem2 = bremsstrahlungLossPerVolume(2.0 * rho, t_kelvin, alpha);
+    try std.testing.expectApproxEqRel(4.0, p_brem2 / p_brem, 1.0e-12);
 }
 
 test "Saha alpha is monotone in temperature at fixed density" {
