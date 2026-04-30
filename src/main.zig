@@ -26,6 +26,77 @@ const saha_g_ratio: f64 = 2.0 * 1.0 / 2.0;
 // Swirl coefficient for applied-field MPD thrust.
 const k_swirl: f64 = 0.5;
 
+// Command-line interface ---------------------------------------------------
+
+const Cli = struct {
+    current: f64 = 2.0e3,             // [A]
+    bz: f64 = 0.0,                    // [T]
+    mdot_g_s: f64 = 0.1,              // [g/s]  (converted to kg/s internally)
+    te_ev: f64 = 2.0,                 // [eV]
+    pressure: f64 = 500.0,            // [Pa]
+    joule_kw: f64 = -1.0,             // [kW]; -1 = use J * V_floor
+    walls: f64 = 0.5,                 // [-]; fraction of Joule lost to walls
+};
+
+fn printHelp() void {
+    std.debug.print(
+        "Usage: lilfa [options]\n" ++
+            "\n" ++
+            "Run the 0-D performance sweeps and a quasi-1-D demo of the lithium\n" ++
+            "MPD thruster. Options below override the 1-D demo operating point;\n" ++
+            "the 0-D survey always sweeps a fixed current set.\n" ++
+            "\n" ++
+            "Options:\n" ++
+            "  --current=<A>     arc current                          (default 2000)\n" ++
+            "  --bz=<T>          applied axial field                  (default 0)\n" ++
+            "  --mdot=<g/s>      lithium mass flow                    (default 0.1)\n" ++
+            "  --te=<eV>         electron temperature for Saha        (default 2.0)\n" ++
+            "  --pressure=<Pa>   chamber pressure                     (default 500)\n" ++
+            "  --joule=<kW>      Joule power dumped in 1-D demo       (default J * V_floor)\n" ++
+            "  --walls=<0..1>    fraction of Joule lost to walls      (default 0.5)\n" ++
+            "  --help, -h        show this message and exit\n",
+        .{},
+    );
+}
+
+fn parseArgsSlice(args: []const []const u8) !?Cli {
+    var cli = Cli{};
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            return null;
+        }
+        if (!std.mem.startsWith(u8, arg, "--")) return error.InvalidArgument;
+        const eq = std.mem.indexOfScalar(u8, arg, '=') orelse return error.MissingValue;
+        const key = arg[2..eq];
+        const value = arg[eq + 1 ..];
+        const num = std.fmt.parseFloat(f64, value) catch return error.BadNumber;
+        if (std.mem.eql(u8, key, "current")) {
+            cli.current = num;
+        } else if (std.mem.eql(u8, key, "bz")) {
+            cli.bz = num;
+        } else if (std.mem.eql(u8, key, "mdot")) {
+            cli.mdot_g_s = num;
+        } else if (std.mem.eql(u8, key, "te")) {
+            cli.te_ev = num;
+        } else if (std.mem.eql(u8, key, "pressure")) {
+            cli.pressure = num;
+        } else if (std.mem.eql(u8, key, "joule")) {
+            cli.joule_kw = num;
+        } else if (std.mem.eql(u8, key, "walls")) {
+            cli.walls = num;
+        } else {
+            return error.UnknownOption;
+        }
+    }
+    return cli;
+}
+
+fn parseCli(allocator: std.mem.Allocator) !?Cli {
+    const argv = try std.process.argsAlloc(allocator);
+    defer std.process.argsFree(allocator, argv);
+    return parseArgsSlice(argv[1..]);
+}
+
 // Geometry of a coaxial MPD thruster ---------------------------------------
 
 const Geometry = struct {
@@ -185,8 +256,21 @@ fn runSweep(
 }
 
 pub fn main() !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    const cli = parseCli(allocator) catch |err| {
+        std.debug.print("argument error: {s}\n", .{@errorName(err)});
+        printHelp();
+        return;
+    } orelse {
+        printHelp();
+        return;
+    };
+
     const geom = Geometry{ .r_cathode = 6.0e-3, .r_anode = 50.0e-3 };
-    const mdot: f64 = 1.0e-4;
+    const mdot: f64 = cli.mdot_g_s * 1.0e-3;
 
     std.debug.print(
         "# Lithium MPD - shape factor = {d:.3}, r_a = {d:.0} mm\n",
@@ -206,24 +290,18 @@ pub fn main() !void {
                 .t_e_ev = 0.5, .pressure = 2000.0 },
         geom, mdot, &currents);
 
-    // Take one operating point from the 0-D model and feed its total thrust
-    // into the quasi-1D solver to see the spatial profile.
-    //
-    // Inlet is set supersonic (Mach 1.5) to avoid Rayleigh-style thermal
-    // choking: in a constant-area channel a body force on subsonic flow can
-    // drive the Mach number through unity and produce a normal shock, which
-    // is physically real but obscures the demonstration. Starting already
-    // supersonic, the body force just adds more momentum.
-    const op_demo = OperatingPoint{ .current = 2.0e3, .mdot = mdot };
+    // 1-D demo: take the CLI operating point and feed its total thrust into
+    // the quasi-1-D solver. Two side-by-side runs (cold and CLI-configured)
+    // make the loss-channel sensitivity visible.
+    const op_demo = OperatingPoint{
+        .current = cli.current,
+        .mdot = mdot,
+        .b_applied = cli.bz,
+        .t_e_ev = cli.te_ev,
+        .pressure = cli.pressure,
+    };
     const perf_demo = evaluate(op_demo, geom);
 
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-
-    // Convergent-divergent (Laval) nozzle: convergent inlet, throat at
-    // 80 mm, divergent expansion past the throat. The j x B body force is
-    // centered at 160 mm — well inside the divergent supersonic region.
     const a_max = math.pi * geom.r_anode * geom.r_anode;
     const a_throat = 0.4 * a_max;
     const sim_template = sim1d.SimParams{
@@ -245,29 +323,61 @@ pub fn main() !void {
         .max_steps = 120_000,
     };
 
-    // Three side-by-side runs to compare loss-channel models:
-    //   1. cold:     no Joule heating (adiabatic Laval expansion).
-    //   2. naive:    full Joule heating dumped into the plasma; T spikes
-    //                because the model has no way to dissipate the heat.
-    //   3. realistic: same Joule heating, but wall_loss_fraction = 0.5
-    //                takes half the ohmic power out of the plasma directly,
-    //                approximating wall conduction + line radiation losses
-    //                that real MPD thrusters bleed off.
+    // Joule power: CLI override if provided, else default to J * V_floor.
+    const joule_w: f64 = if (cli.joule_kw >= 0.0)
+        cli.joule_kw * 1.0e3
+    else
+        op_demo.current * op_demo.v_floor;
+
     var sim_cold = sim_template;
     sim_cold.joule_power_total = 0.0;
     _ = try sim1d.run(allocator, sim_cold);
 
-    var sim_naive = sim_template;
-    sim_naive.joule_power_total = op_demo.current * op_demo.v_floor;
-    _ = try sim1d.run(allocator, sim_naive);
-
-    var sim_realistic = sim_template;
-    sim_realistic.joule_power_total = op_demo.current * op_demo.v_floor;
-    sim_realistic.wall_loss_fraction = 0.5;
-    _ = try sim1d.run(allocator, sim_realistic);
+    var sim_user = sim_template;
+    sim_user.joule_power_total = joule_w;
+    sim_user.wall_loss_fraction = cli.walls;
+    _ = try sim1d.run(allocator, sim_user);
 }
 
 // Tests --------------------------------------------------------------------
+
+test "CLI: empty args returns defaults" {
+    const empty: []const []const u8 = &.{};
+    const cli = (try parseArgsSlice(empty)).?;
+    try std.testing.expectEqual(@as(f64, 2.0e3), cli.current);
+    try std.testing.expectEqual(@as(f64, 0.0), cli.bz);
+    try std.testing.expectEqual(@as(f64, 0.1), cli.mdot_g_s);
+    try std.testing.expectEqual(@as(f64, 0.5), cli.walls);
+}
+
+test "CLI: parses values" {
+    const args = [_][]const u8{ "--current=4000", "--bz=0.2", "--walls=0.7", "--joule=75" };
+    const cli = (try parseArgsSlice(&args)).?;
+    try std.testing.expectEqual(@as(f64, 4000.0), cli.current);
+    try std.testing.expectEqual(@as(f64, 0.2), cli.bz);
+    try std.testing.expectEqual(@as(f64, 0.7), cli.walls);
+    try std.testing.expectEqual(@as(f64, 75.0), cli.joule_kw);
+}
+
+test "CLI: --help returns null sentinel" {
+    const args = [_][]const u8{"--help"};
+    try std.testing.expectEqual(@as(?Cli, null), try parseArgsSlice(&args));
+}
+
+test "CLI: rejects unknown option" {
+    const args = [_][]const u8{"--foo=1"};
+    try std.testing.expectError(error.UnknownOption, parseArgsSlice(&args));
+}
+
+test "CLI: rejects malformed argument" {
+    const args = [_][]const u8{"current=1"};
+    try std.testing.expectError(error.InvalidArgument, parseArgsSlice(&args));
+}
+
+test "CLI: rejects missing value" {
+    const args = [_][]const u8{"--current"};
+    try std.testing.expectError(error.MissingValue, parseArgsSlice(&args));
+}
 
 test "shape factor matches ln(r_a/r_c) + 3/4" {
     const geom = Geometry{ .r_cathode = 1.0e-2, .r_anode = 1.0e-1 };

@@ -7,11 +7,26 @@ and a `j x B` body force. Written in Zig.
 ## Build
 
 ```sh
-zig build run     # sweep current at fixed mass flow, print performance table
+zig build run     # default operating point (2 kA, 0.1 g/s Li, 50% wall loss)
 zig build test    # unit tests
+zig build run -- --help    # full option list
 ```
 
 Pinned to Zig 0.15.2.
+
+### CLI overrides
+
+The 1-D demo accepts `--key=value` overrides without recompilation:
+
+```sh
+zig build run -- --current=4000 --bz=0.1 --walls=0.7
+zig build run -- --joule=0                  # adiabatic Laval expansion
+zig build run -- --walls=0 --joule=200      # over-driven, T explodes
+zig build run -- --te=0.5 --pressure=2000   # cold-plasma 0-D survey too
+```
+
+The 0-D survey always prints a fixed multi-current sweep; CLI flags
+configure the 1-D demo's operating point and loss model.
 
 ## Model
 
